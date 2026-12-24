@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Atsushi Yamatomi
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: ros:jazzy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ros2_ws/src/cmd_vel_guard
+      - name: Build and run tests
+        run: bash ./ros2_ws/src/cmd_vel_guard/test/test.bash "$GITHUB_WORKSPACE"
