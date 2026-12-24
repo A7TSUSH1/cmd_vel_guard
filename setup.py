@@ -1,10 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Atsushi Yamatomi
+# SPDX-License-Identifier: BSD-3-Clause
+
 from setuptools import find_packages, setup
 
 package_name = 'cmd_vel_guard'
 
 setup(
     name=package_name,
-    version='0.0.0',
+    version='0.1.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -13,9 +16,9 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='atsushi',
+    maintainer='Atsushi Yamatomi',
     maintainer_email='s25c1122kz@chibatech.ac.jp',
-    description='TODO: Package description',
+    description='Multi-stage safety velocity filter package for ROS 2 mobile robots',
     license='BSD-3-Clause',
     extras_require={
         'test': [
@@ -24,6 +27,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'velocity_guard = cmd_vel_guard.velocity_guard:main',
         ],
     },
 )
