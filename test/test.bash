@@ -12,10 +12,8 @@ export RCUTILS_LOGGING_BUFFERED_STREAM=0
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 
-pass=0
 fail=0
 LOG="/tmp/cmd_vel_guard_test.log"
-SAMPLES="/tmp/cmd_vel_guard_samples.txt"
 LAUNCH_PID=""
 
 stop_launch() {
@@ -40,36 +38,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ok() {
-    echo "PASS: $1"
-    pass=$((pass + 1))
-}
-
-ng() {
-    echo "FAIL (line $1): $2"
-    fail=$((fail + 1))
-}
-
 wait_for_log() {
     local pattern="$1"
     local timeout_sec="$2"
     local i
     for ((i = 0; i < timeout_sec * 10; i++)); do
-        if grep -q "$pattern" "$LOG"; then
-            return 0
-        fi
-        sleep 0.1
-    done
-    return 1
-}
-
-wait_for_log_after() {
-    local start_line="$1"
-    local pattern="$2"
-    local timeout_sec="$3"
-    local i
-    for ((i = 0; i < timeout_sec * 10; i++)); do
-        if tail -n +"$start_line" "$LOG" | grep -q "$pattern"; then
+        if [ -f "$LOG" ] && grep -q "$pattern" "$LOG"; then
             return 0
         fi
         sleep 0.1
@@ -87,173 +61,307 @@ set -u
 
 # 1. Unit tests for pure helper functions
 if python3 -m unittest discover -s src/cmd_vel_guard/test -p "test_logic.py" -v; then
-    ok "unit tests (test_logic.py)"
+    echo "PASS: unit tests (test_logic.py)"
 else
-    ng "$LINENO" "unit tests (test_logic.py)"
+    echo "FAIL: unit tests (test_logic.py)"
+    fail=$((fail + 1))
 fi
 
-# 2. Launch both nodes via launch file
-rm -f "$LOG" "$SAMPLES"
+# 2. Launch both nodes via launch file and wait until status_monitor logs IDLE
+rm -f "$LOG"
 ros2 launch cmd_vel_guard cmd_vel_guard.launch.py \
     max_linear_vel:=0.6 cmd_timeout:=0.4 > "$LOG" 2>&1 &
 LAUNCH_PID=$!
 
-if wait_for_log "State: IDLE" 10; then
-    ok "launch and initial IDLE state"
+if wait_for_log "State: IDLE" 15; then
+    echo "PASS: launch and initial IDLE log"
 else
-    ng "$LINENO" "launch and initial IDLE state"
+    echo "FAIL: launch and initial IDLE log"
+    fail=$((fail + 1))
 fi
 
-# 3. Velocity clamping and acceleration limiting
-timeout 3 ros2 topic pub -r 20 /cmd_vel_raw geometry_msgs/msg/Twist \
-    "{linear: {x: 2.0}}" > /dev/null 2>&1 &
-PUB_PID=$!
-sleep 0.5
-timeout 2.5 ros2 topic echo /cmd_vel geometry_msgs/msg/Twist \
-    --field linear.x > "$SAMPLES" 2>/dev/null || true
-wait "$PUB_PID" 2>/dev/null || true
-
-if python3 - "$SAMPLES" <<'PYEOF'
+# 3. Run rclpy-based integration checks
+if ! python3 - <<'PYEOF'
+import math
 import sys
+import time
 
-vals = []
-with open(sys.argv[1], encoding='utf-8') as f:
-    for line in f:
-        s = line.strip()
-        try:
-            vals.append(float(s))
-        except ValueError:
-            continue
+from diagnostic_msgs.msg import DiagnosticStatus
+from geometry_msgs.msg import Twist
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import GetParameters, SetParameters
+import rclpy
+from rclpy.node import Node
+from std_srvs.srv import SetBool
 
-if not vals:
-    print('No /cmd_vel samples received')
-    sys.exit(1)
-if max(vals) > 0.6001:
-    print(f'Velocity exceeded limit 0.6: max={max(vals)}')
-    sys.exit(1)
-if max(vals) <= 0.0:
-    print(f'Velocity did not increase: max={max(vals)}')
-    sys.exit(1)
-print(f'Samples={len(vals)}, min={min(vals):.3f}, max={max(vals):.3f}')
+
+class GuardVerifier(Node):
+    def __init__(self):
+        super().__init__('guard_verifier')
+        self.pub = self.create_publisher(Twist, '/cmd_vel_raw', 10)
+        self.vel_samples = []
+        self.states = []
+        self.latest_state = None
+        self.latest_vx = None
+
+        self.create_subscription(Twist, '/cmd_vel', self._vel_cb, 50)
+        self.create_subscription(
+            DiagnosticStatus, '/velocity_guard/status', self._status_cb, 50
+        )
+        self.estop_cli = self.create_client(SetBool, '/emergency_stop')
+        self.set_param_cli = self.create_client(
+            SetParameters, '/velocity_guard/set_parameters'
+        )
+        self.get_param_cli = self.create_client(
+            GetParameters, '/velocity_guard/get_parameters'
+        )
+
+    def _vel_cb(self, msg: Twist):
+        self.latest_vx = msg.linear.x
+        self.vel_samples.append(msg.linear.x)
+
+    def _status_cb(self, msg: DiagnosticStatus):
+        kv = {item.key: item.value for item in msg.values}
+        state = kv.get('state')
+        if state is not None:
+            self.latest_state = state
+            self.states.append(state)
+
+    def spin_until(self, predicate, timeout_sec=10.0):
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if predicate():
+                return True
+        return False
+
+    def publish_while(self, vx: float, duration_sec: float, rate_hz=20.0):
+        msg = Twist()
+        msg.linear.x = vx
+        period = 1.0 / rate_hz
+        deadline = time.monotonic() + duration_sec
+        next_pub = time.monotonic()
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_pub:
+                self.pub.publish(msg)
+                next_pub = now + period
+            rclpy.spin_once(self, timeout_sec=0.02)
+
+    def call_service(self, client, req, name: str, timeout_sec=10.0):
+        if not client.wait_for_service(timeout_sec=timeout_sec):
+            raise RuntimeError(f'Service not available: {name}')
+        future = client.call_async(req)
+        if not self.spin_until(future.done, timeout_sec=timeout_sec):
+            raise RuntimeError(f'Service call timed out: {name}')
+        return future.result()
+
+    def set_double_param(self, name: str, value: float):
+        param = Parameter(
+            name=name,
+            value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE,
+                double_value=value,
+            ),
+        )
+        res = self.call_service(
+            self.set_param_cli,
+            SetParameters.Request(parameters=[param]),
+            'set_parameters',
+        )
+        return res.results[0]
+
+    def get_double_param(self, name: str):
+        res = self.call_service(
+            self.get_param_cli,
+            GetParameters.Request(names=[name]),
+            'get_parameters',
+        )
+        return res.values[0].double_value
+
+
+def main():
+    rclpy.init()
+    node = GuardVerifier()
+    failures = 0
+
+    def report(ok: bool, label: str, detail: str = ''):
+        nonlocal failures
+        if ok:
+            print(f'PASS: {label}', flush=True)
+        else:
+            failures += 1
+            suffix = f' ({detail})' if detail else ''
+            print(f'FAIL: {label}{suffix}', flush=True)
+
+    try:
+        connected = node.spin_until(
+            lambda: (
+                node.pub.get_subscription_count() >= 1
+                and node.latest_state == 'IDLE'
+            ),
+            timeout_sec=15.0,
+        )
+        report(
+            connected,
+            'connected to velocity_guard in IDLE state',
+            f'subs={node.pub.get_subscription_count()}, state={node.latest_state}',
+        )
+        if not connected:
+            return 1
+
+        # Velocity clamp (limit is 0.6 m/s from launch arg)
+        node.vel_samples.clear()
+        node.states.clear()
+        node.publish_while(2.0, 1.0)
+        vals = list(node.vel_samples)
+        clamped_ok = bool(vals) and 0.0 < max(vals) <= 0.6001
+        detail = (
+            f'n={len(vals)}, min={min(vals):.3f}, max={max(vals):.3f}'
+            if vals
+            else 'no /cmd_vel samples'
+        )
+        print(f'  /cmd_vel stats: {detail}', flush=True)
+        report(clamped_ok, 'velocity clamped within 0.6 m/s', detail)
+        report(
+            'CLAMPED' in node.states,
+            'status transitioned to CLAMPED',
+            f'states={sorted(set(node.states))}',
+        )
+
+        # Timeout stop (cmd_timeout is 0.4 s)
+        node.states.clear()
+        timed_out = node.spin_until(
+            lambda: 'TIMEOUT' in node.states, timeout_sec=5.0
+        )
+        stopped = node.spin_until(
+            lambda: node.latest_vx is not None and abs(node.latest_vx) <= 1e-6,
+            timeout_sec=3.0,
+        )
+        report(
+            timed_out and stopped,
+            'status transitioned to TIMEOUT and stopped',
+            f'timed_out={timed_out}, latest_vx={node.latest_vx}',
+        )
+
+        # Normal command -> ACTIVE
+        node.states.clear()
+        node.publish_while(0.2, 0.5)
+        active = 'ACTIVE' in node.states or node.spin_until(
+            lambda: 'ACTIVE' in node.states, timeout_sec=2.0
+        )
+        report(
+            active,
+            'status transitioned to ACTIVE',
+            f'states={sorted(set(node.states))}',
+        )
+
+        # NaN rejection -> INVALID_CMD
+        node.states.clear()
+        node.publish_while(math.nan, 0.3)
+        invalid = 'INVALID_CMD' in node.states or node.spin_until(
+            lambda: 'INVALID_CMD' in node.states, timeout_sec=2.0
+        )
+        report(
+            invalid,
+            'NaN rejected and status transitioned to INVALID_CMD',
+            f'states={sorted(set(node.states))}',
+        )
+
+        # Emergency stop engage
+        node.states.clear()
+        res_on = node.call_service(
+            node.estop_cli, SetBool.Request(data=True), 'emergency_stop'
+        )
+        is_estop = node.spin_until(
+            lambda: node.latest_state == 'ESTOP', timeout_sec=5.0
+        )
+        report(
+            res_on.success and is_estop,
+            'emergency stop engaged and status is ESTOP',
+            f'success={res_on.success}, state={node.latest_state}',
+        )
+
+        # Commands blocked during ESTOP
+        node.vel_samples.clear()
+        node.publish_while(0.5, 0.5)
+        estop_vals = list(node.vel_samples)
+        blocked_ok = bool(estop_vals) and all(
+            abs(v) <= 1e-6 for v in estop_vals
+        )
+        report(
+            blocked_ok,
+            'commands blocked at 0.0 during ESTOP',
+            f'n={len(estop_vals)}, sample={estop_vals[:5]}',
+        )
+
+        # Emergency stop release -> IDLE
+        res_off = node.call_service(
+            node.estop_cli, SetBool.Request(data=False), 'emergency_stop'
+        )
+        back_idle = node.spin_until(
+            lambda: node.latest_state == 'IDLE', timeout_sec=5.0
+        )
+        report(
+            res_off.success and back_idle,
+            'emergency stop released and returned to IDLE',
+            f'success={res_off.success}, state={node.latest_state}',
+        )
+
+        # Dynamic parameter validation
+        bad = node.set_double_param('max_linear_vel', -1.0)
+        good = node.set_double_param('max_linear_vel', 0.3)
+        val = node.get_double_param('max_linear_vel')
+        param_ok = (not bad.successful) and good.successful and abs(val - 0.3) < 1e-6
+        report(
+            param_ok,
+            'dynamic parameter validation',
+            f'bad={bad.successful} ({bad.reason}), good={good.successful}, get={val}',
+        )
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+    return 0 if failures == 0 else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
 PYEOF
 then
-    ok "velocity clamped within 0.6 m/s"
-else
-    ng "$LINENO" "velocity clamped within 0.6 m/s"
+    fail=$((fail + 1))
 fi
 
-if wait_for_log "State: CLAMPED" 5; then
-    ok "status transitioned to CLAMPED"
-else
-    ng "$LINENO" "status transitioned to CLAMPED"
-fi
-
-# 4. Timeout stop after command stream ends
-if wait_for_log "State: TIMEOUT" 5; then
-    ok "status transitioned to TIMEOUT"
-else
-    ng "$LINENO" "status transitioned to TIMEOUT"
-fi
-
-# 5. Normal command transitions to ACTIVE
-timeout 2.5 ros2 topic pub -r 10 /cmd_vel_raw geometry_msgs/msg/Twist \
-    "{linear: {x: 0.2}}" > /dev/null 2>&1 || true
-if wait_for_log "State: ACTIVE" 5; then
-    ok "status transitioned to ACTIVE"
-else
-    ng "$LINENO" "status transitioned to ACTIVE"
-fi
-
-# 6. NaN rejection transitions to INVALID_CMD
-timeout 2.5 ros2 topic pub -r 5 /cmd_vel_raw geometry_msgs/msg/Twist \
-    "{linear: {x: .nan}}" > /dev/null 2>&1 || true
-if wait_for_log "State: INVALID_CMD" 5; then
-    ok "NaN rejected and status transitioned to INVALID_CMD"
-else
-    ng "$LINENO" "NaN rejected and status transitioned to INVALID_CMD"
-fi
-
-# 7. Emergency stop engage blocks commands and reports ESTOP
-estop_on=$(timeout 10 ros2 service call /emergency_stop \
-    std_srvs/srv/SetBool "{data: true}" 2>&1 || true)
-if echo "$estop_on" | grep -q "success=True" && wait_for_log "State: ESTOP" 5; then
-    ok "emergency stop engaged and status is ESTOP"
-else
-    ng "$LINENO" "emergency stop engaged: $estop_on"
-fi
-
-timeout 2 ros2 topic pub -r 10 /cmd_vel_raw geometry_msgs/msg/Twist \
-    "{linear: {x: 0.5}}" > /dev/null 2>&1 &
-PUB_PID=$!
-sleep 0.5
-timeout 1.5 ros2 topic echo /cmd_vel geometry_msgs/msg/Twist \
-    --field linear.x > "$SAMPLES" 2>/dev/null || true
-wait "$PUB_PID" 2>/dev/null || true
-
-if python3 - "$SAMPLES" <<'PYEOF'
-import sys
-
-vals = []
-with open(sys.argv[1], encoding='utf-8') as f:
-    for line in f:
-        s = line.strip()
-        try:
-            vals.append(float(s))
-        except ValueError:
-            continue
-
-if not vals:
-    print('No /cmd_vel samples during ESTOP')
-    sys.exit(1)
-if any(abs(v) > 1e-6 for v in vals):
-    print(f'Non-zero velocity during ESTOP: {vals[:5]}')
-    sys.exit(1)
-PYEOF
-then
-    ok "commands blocked at 0.0 during ESTOP"
-else
-    ng "$LINENO" "commands blocked at 0.0 during ESTOP"
-fi
-
-# 8. Emergency stop release returns to IDLE
-next_line=$(( $(wc -l < "$LOG") + 1 ))
-estop_off=$(timeout 10 ros2 service call /emergency_stop \
-    std_srvs/srv/SetBool "{data: false}" 2>&1 || true)
-if echo "$estop_off" | grep -q "success=True" \
-    && wait_for_log_after "$next_line" "State: IDLE" 5; then
-    ok "emergency stop released and returned to IDLE"
-else
-    ng "$LINENO" "emergency stop released: $estop_off"
-fi
-
-# 9. Dynamic parameter validation (reject invalid, accept valid)
-bad_param=$(timeout 10 ros2 param set /velocity_guard \
-    max_linear_vel -1.0 2>&1 || true)
-good_param=$(timeout 10 ros2 param set /velocity_guard \
-    max_linear_vel 0.3 2>&1 || true)
-get_param=$(timeout 10 ros2 param get /velocity_guard \
-    max_linear_vel 2>&1 || true)
-
-if echo "$bad_param" | grep -q "Setting parameter failed" \
-    && echo "$good_param" | grep -q "Set parameter successful" \
-    && echo "$get_param" | grep -q "0.3"; then
-    ok "dynamic parameter validation"
-else
-    ng "$LINENO" "dynamic parameter validation ($bad_param | $good_param | $get_param)"
-fi
-
-# 10. Clean shutdown without Traceback
+# 4. Stop launch cleanly so logs are flushed before inspection
 stop_launch
 
-if ! grep -q "Traceback" "$LOG"; then
-    ok "clean shutdown without Traceback"
+# 5. Verify status_monitor logged every state transition
+missing=0
+for state in IDLE CLAMPED TIMEOUT ACTIVE INVALID_CMD ESTOP; do
+    if ! grep -q "State: $state" "$LOG"; then
+        echo "FAIL: status_monitor log missing State: $state"
+        missing=1
+    fi
+done
+if [ "$missing" -eq 0 ]; then
+    echo "PASS: status_monitor logged all state transitions"
 else
-    ng "$LINENO" "Traceback found in launch log"
+    fail=$((fail + 1))
 fi
 
-echo "PASS: $pass, FAIL: $fail"
+# 6. Verify no Traceback in launch log
+if ! grep -q "Traceback" "$LOG"; then
+    echo "PASS: clean shutdown without Traceback"
+else
+    echo "FAIL: Traceback found in launch log"
+    fail=$((fail + 1))
+fi
+
 if [ "$fail" -ne 0 ]; then
+    echo "RESULT: FAIL"
     echo "--- launch log ---"
     cat "$LOG"
     exit 1
 fi
+echo "RESULT: ALL PASS"
